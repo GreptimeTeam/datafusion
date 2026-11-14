@@ -29,7 +29,7 @@ use datafusion_execution::memory_pool::proxy::HashTableAllocExt;
 use hashbrown::hash_table::HashTable;
 use std::marker::PhantomData;
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::aggregates::AGGREGATION_HASH_SEED;
 
@@ -57,6 +57,15 @@ pub struct DictionaryGroupValuesColumn<K: ArrowDictionaryKeyType + Send + Sync> 
     val_to_inner: Vec<usize>,
     /// Reusable hash buffer for the dictionary values array.
     val_hashes: Vec<u64>,
+    /// Weak reference to the values array that `val_hashes` and `val_to_inner`
+    /// were built for. A matching live array reuses both caches without
+    /// retaining an input dictionary after its batch is released.
+    cached_values: Option<Weak<dyn Array>>,
+    /// Whether the outer table guarantees each append creates a new group, so
+    /// inner slots and group indices are identical.
+    values_are_group_unique: bool,
+    #[cfg(test)]
+    hash_builds: usize,
     _phantom: PhantomData<K>,
 }
 
@@ -73,6 +82,10 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> DictionaryGroupValuesColumn<K> {
             random_state: AGGREGATION_HASH_SEED,
             val_to_inner: Vec::default(),
             val_hashes: Vec::default(),
+            cached_values: None,
+            values_are_group_unique: false,
+            #[cfg(test)]
+            hash_builds: 0,
             _phantom: PhantomData,
         }
     }
@@ -159,6 +172,11 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> DictionaryGroupValuesColumn<K> {
     }
 
     fn hash_values(&mut self, values: &ArrayRef) {
+        #[cfg(test)]
+        {
+            self.hash_builds += 1;
+        }
+        self.cached_values = None;
         self.val_hashes.clear();
         self.val_hashes.resize(values.len(), 0);
         create_hashes(
@@ -167,6 +185,42 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> DictionaryGroupValuesColumn<K> {
             &mut self.val_hashes,
         )
         .unwrap();
+    }
+
+    fn is_cached(&self, values: &ArrayRef) -> bool {
+        self.cached_values
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|cached| Arc::ptr_eq(&cached, values))
+    }
+
+    /// Makes `val_hashes` and `val_to_inner` correspond to `dict_values`,
+    /// reusing them when they were already built for this same values array.
+    ///
+    /// `take`, `filter` and repartitioning clone the values `Arc` and rewrite
+    /// only the keys, so batches in a partition usually share one values
+    /// array; without this the per-batch cost is O(dictionary cardinality)
+    /// rather than O(rows). `take_n` remaps `inner` and clears
+    /// `cached_values`, forcing a rebuild.
+    fn sync_value_cache(&mut self, dict_values: &ArrayRef) {
+        if self.is_cached(dict_values) {
+            return;
+        }
+        self.hash_values(dict_values);
+        self.val_to_inner.clear();
+        self.val_to_inner.resize(dict_values.len(), usize::MAX);
+        self.cached_values = Some(Arc::downgrade(dict_values));
+    }
+
+    fn insert_value(&mut self, dict_values: &ArrayRef, val_idx: usize) -> Result<usize> {
+        if self.values_are_group_unique {
+            let slot = self.group_to_inner.len();
+            debug_assert_eq!(slot, self.inner.len());
+            self.inner.append_val(dict_values, val_idx)?;
+            Ok(slot)
+        } else {
+            self.find_or_insert_value(dict_values, val_idx, self.val_hashes[val_idx])
+        }
     }
 
     fn find_or_insert_value(
@@ -196,6 +250,26 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> DictionaryGroupValuesColumn<K> {
                 Ok(slot)
             }
         }
+    }
+
+    fn equal_to_uncached(
+        val_to_inner: &mut [usize],
+        inner: &dyn GroupColumn,
+        null_array: &ArrayRef,
+        dict_values: &ArrayRef,
+        val_idx: usize,
+        lhs_slot: usize,
+    ) -> bool {
+        let equal = if dict_values.is_null(val_idx) {
+            inner.equal_to(lhs_slot, null_array, 0)
+        } else {
+            inner.equal_to(lhs_slot, dict_values, val_idx)
+        };
+
+        if equal {
+            val_to_inner[val_idx] = lhs_slot;
+        }
+        equal
     }
 
     fn find_or_insert_null(&mut self) -> Result<usize> {
@@ -296,13 +370,60 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
             }
             Some(val_idx) => {
                 let dict_values = dict.values();
-                let single = dict_values.slice(val_idx, 1);
-                self.hash_values(&single);
-                self.find_or_insert_value(dict_values, val_idx, self.val_hashes[0])?
+                self.sync_value_cache(dict_values);
+                self.insert_value(dict_values, val_idx)?
             }
         };
         self.group_to_inner.push(inner_slot);
         self.check_key_overflow()
+    }
+
+    fn dictionary_hashes<'a>(
+        &'a mut self,
+        values: &ArrayRef,
+        group_unique: bool,
+    ) -> Option<&'a [u64]> {
+        self.values_are_group_unique = group_unique;
+        self.sync_value_cache(values);
+        Some(&self.val_hashes)
+    }
+
+    fn try_map_dictionary_groups(
+        &self,
+        array: &ArrayRef,
+        groups: &mut Vec<usize>,
+    ) -> bool {
+        if !self.values_are_group_unique {
+            return false;
+        }
+
+        let dictionary = array.as_dictionary::<K>();
+        if !self.is_cached(dictionary.values()) {
+            return false;
+        }
+
+        let keys = dictionary.keys();
+        let raw_keys = keys.values();
+        let nulls = keys.nulls();
+        groups.clear();
+        for row in 0..dictionary.len() {
+            let group = if nulls.is_some_and(|nulls| nulls.is_null(row)) {
+                self.null_inner_slot.unwrap_or(usize::MAX)
+            } else {
+                self.val_to_inner[raw_keys[row].as_usize()]
+            };
+            if group == usize::MAX {
+                groups.clear();
+                return false;
+            }
+            groups.push(group);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn dictionary_hash_builds(&self) -> usize {
+        self.hash_builds
     }
 
     fn vectorized_equal_to(
@@ -375,15 +496,98 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
         }
     }
 
+    fn vectorized_equal_to_cached(
+        &mut self,
+        lhs_rows: &[usize],
+        array: &ArrayRef,
+        rhs_rows: &[usize],
+        equal_to_results: &mut BooleanBufferBuilder,
+    ) {
+        let dict = array.as_dictionary::<K>();
+        let dict_keys = dict.keys();
+        let dict_values = dict.values();
+
+        let cached = self.is_cached(dict_values);
+        if !cached && rhs_rows.len() < dict_values.len() {
+            self.equal_to_per_row(
+                lhs_rows,
+                dict_values,
+                dict,
+                rhs_rows,
+                equal_to_results,
+            );
+            return;
+        }
+        self.sync_value_cache(dict_values);
+
+        let raw_keys = dict_keys.values();
+        let group_to_inner = self.group_to_inner.as_slice();
+        let val_to_inner = self.val_to_inner.as_mut_slice();
+        let inner = &*self.inner;
+        let null_array = &self.null_array;
+        let null_inner_slot = self.null_inner_slot;
+        if dict_keys.null_count() == 0 {
+            // No null keys : skip the get_bit guard: we only ever write false,
+            // so overwriting an already-false bit is a no-op.
+            for (idx, (&lhs_row, &rhs_row)) in
+                lhs_rows.iter().zip(rhs_rows.iter()).enumerate()
+            {
+                let val_idx = raw_keys[rhs_row].as_usize();
+                let lhs_slot = group_to_inner[lhs_row];
+                let equal = match val_to_inner[val_idx] {
+                    usize::MAX => Self::equal_to_uncached(
+                        val_to_inner,
+                        inner,
+                        null_array,
+                        dict_values,
+                        val_idx,
+                        lhs_slot,
+                    ),
+                    slot => slot == lhs_slot,
+                };
+                if !equal {
+                    equal_to_results.set_bit(idx, false);
+                }
+            }
+        } else {
+            let null_buf = dict_keys.nulls().unwrap();
+            for (idx, (&lhs_row, &rhs_row)) in
+                lhs_rows.iter().zip(rhs_rows.iter()).enumerate()
+            {
+                if equal_to_results.get_bit(idx) {
+                    // A null key is not a position in the values array, so it
+                    // resolves straight to the null slot instead of going
+                    // through `val_to_inner`.
+                    let lhs_slot = group_to_inner[lhs_row];
+                    let equal = if null_buf.is_null(rhs_row) {
+                        null_inner_slot == Some(lhs_slot)
+                    } else {
+                        let val_idx = raw_keys[rhs_row].as_usize();
+                        match val_to_inner[val_idx] {
+                            usize::MAX => Self::equal_to_uncached(
+                                val_to_inner,
+                                inner,
+                                null_array,
+                                dict_values,
+                                val_idx,
+                                lhs_slot,
+                            ),
+                            slot => slot == lhs_slot,
+                        }
+                    };
+                    if !equal {
+                        equal_to_results.set_bit(idx, false);
+                    }
+                }
+            }
+        }
+    }
+
     fn vectorized_append(&mut self, array: &ArrayRef, rows: &[usize]) -> Result<()> {
         let dict = array.as_dictionary::<K>();
         let dict_keys = dict.keys();
         let dict_values = dict.values();
-        let num_distinct = dict_values.len();
-
-        self.hash_values(dict_values);
-        self.val_to_inner.clear();
-        self.val_to_inner.resize(num_distinct, usize::MAX);
+        self.sync_value_cache(dict_values);
 
         self.group_to_inner.try_reserve(rows.len()).map_err(|e| {
             datafusion_common::DataFusionError::from(
@@ -400,11 +604,7 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
                     self.val_to_inner[val_idx] = if dict_values.is_null(val_idx) {
                         self.find_or_insert_null()?
                     } else {
-                        self.find_or_insert_value(
-                            dict_values,
-                            val_idx,
-                            self.val_hashes[val_idx],
-                        )?
+                        self.insert_value(dict_values, val_idx)?
                     };
                 }
                 self.group_to_inner.push(self.val_to_inner[val_idx]);
@@ -421,11 +621,7 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
                         self.val_to_inner[val_idx] = if dict_values.is_null(val_idx) {
                             self.find_or_insert_null()?
                         } else {
-                            self.find_or_insert_value(
-                                dict_values,
-                                val_idx,
-                                self.val_hashes[val_idx],
-                            )?
+                            self.insert_value(dict_values, val_idx)?
                         };
                     }
                     self.val_to_inner[val_idx]
@@ -492,9 +688,11 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
         let emitted: ArrayRef =
             Arc::new(DictionaryArray::<K>::new(emitted_keys, compact_emit_values));
 
+        // Preserve group order so inner slots remain equal to group indices
+        // when this is the only grouping column.
         let remaining = self.group_to_inner[n..].to_vec();
         let mut old_to_new = vec![usize::MAX; old_inner_len];
-        let mut new_to_old = Vec::new();
+        let mut new_to_old: Vec<usize> = Vec::new();
         for &old in &remaining {
             if old_to_new[old] == usize::MAX {
                 old_to_new[old] = new_to_old.len();
@@ -505,7 +703,13 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
         self.value_dedup = HashTable::new();
         self.value_dedup_size = 0;
         self.null_inner_slot = None;
-        self.hash_values(&all_inner_values);
+
+        if self.values_are_group_unique {
+            self.cached_values = None;
+            self.val_hashes.clear();
+        } else {
+            self.hash_values(&all_inner_values);
+        }
 
         for (new_slot, &old_slot) in new_to_old.iter().enumerate() {
             if all_inner_values.is_null(old_slot) {
@@ -517,11 +721,13 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
                 self.inner
                     .append_val(&all_inner_values, old_slot)
                     .expect("append value failed in take_n");
-                self.value_dedup.insert_accounted(
-                    (self.val_hashes[old_slot], new_slot),
-                    |&(entry_hash, _)| entry_hash,
-                    &mut self.value_dedup_size,
-                );
+                if !self.values_are_group_unique {
+                    self.value_dedup.insert_accounted(
+                        (self.val_hashes[old_slot], new_slot),
+                        |&(entry_hash, _)| entry_hash,
+                        &mut self.value_dedup_size,
+                    );
+                }
             }
         }
 
