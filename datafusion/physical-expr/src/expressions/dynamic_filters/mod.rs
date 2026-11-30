@@ -400,7 +400,7 @@ impl DynamicFilterPhysicalExpr {
 
     /// Returns `true` if this filter has been marked complete via
     /// [`Self::mark_complete`] and will therefore never change again.
-    pub(crate) fn is_complete(&self) -> bool {
+    pub fn is_complete(&self) -> bool {
         self.inner.read().is_complete
     }
 
@@ -1008,6 +1008,42 @@ mod test {
 
         // wait_complete should return immediately
         dynamic_filter.wait_complete().await;
+    }
+
+    #[test]
+    fn test_is_complete_initially_false() {
+        let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![],
+            lit(42) as Arc<dyn PhysicalExpr>,
+        ));
+
+        assert!(!dynamic_filter.is_complete());
+    }
+
+    #[test]
+    fn test_is_complete_false_after_update() {
+        let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![],
+            lit(42) as Arc<dyn PhysicalExpr>,
+        ));
+
+        dynamic_filter
+            .update(lit(43) as Arc<dyn PhysicalExpr>)
+            .expect("Failed to update expression");
+
+        assert!(!dynamic_filter.is_complete());
+    }
+
+    #[test]
+    fn test_is_complete_true_after_mark_complete() {
+        let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![],
+            lit(42) as Arc<dyn PhysicalExpr>,
+        ));
+
+        dynamic_filter.mark_complete();
+
+        assert!(dynamic_filter.is_complete());
     }
 
     #[test]
