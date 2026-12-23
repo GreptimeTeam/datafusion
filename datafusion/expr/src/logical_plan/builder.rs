@@ -26,7 +26,7 @@ use std::sync::Arc;
 use crate::dml::CopyTo;
 use crate::expr::{Alias, PlannedReplaceSelectItem, Sort as SortExpr};
 use crate::expr_rewriter::{
-    coerce_plan_expr_for_schema, normalize_col,
+    ColumnNormalizer, coerce_plan_expr_for_schema, normalize_col,
     normalize_col_with_schemas_and_ambiguity_check, normalize_cols, normalize_sorts,
     rewrite_sort_cols_by_aggs,
 };
@@ -38,13 +38,13 @@ use crate::logical_plan::{
 };
 use crate::select_expr::SelectExpr;
 use crate::utils::{
-    can_hash, columnize_expr, compare_sort_expr, expand_qualified_wildcard,
-    expand_wildcard, expr_to_columns, find_valid_equijoin_key_pair,
+    columnize_expr, compare_sort_expr, expand_qualified_wildcard,
+    expand_wildcard_with_keys, expr_to_columns, find_valid_equijoin_key_pair,
     group_window_expr_by_sort_keys,
 };
 use crate::{
-    DmlStatement, ExplainOption, Expr, ExprSchemable, Operator, RecursiveQuery,
-    Statement, TableProviderFilterPushDown, TableSource, WriteOp, and, binary_expr, lit,
+    DmlStatement, ExplainOption, Expr, ExprSchemable, RecursiveQuery, Statement,
+    TableProviderFilterPushDown, TableSource, WriteOp, lit,
 };
 
 use super::dml::InsertOp;
@@ -56,8 +56,7 @@ use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
     Column, Constraints, DFSchema, DFSchemaRef, NullEquality, Result, ScalarValue,
     TableReference, ToDFSchema, UnnestOptions, exec_err,
-    get_target_functional_dependencies, internal_datafusion_err, plan_datafusion_err,
-    plan_err,
+    get_target_functional_dependencies, plan_datafusion_err, plan_err,
 };
 use datafusion_expr_common::type_coercion::binary::type_union_resolution;
 
@@ -720,24 +719,43 @@ impl LogicalPlanBuilder {
         curr_plan: LogicalPlan,
         missing_cols: &IndexSet<Column>,
         is_distinct: bool,
+        sort_aliases: &mut HashMap<Column, Column>,
     ) -> Result<LogicalPlan> {
         match curr_plan {
             LogicalPlan::Projection(Projection {
                 input,
                 mut expr,
-                schema: _,
+                schema,
             }) if missing_cols.iter().all(|c| input.schema().has_column(c)) => {
-                let mut missing_exprs = missing_cols
-                    .iter()
-                    .map(|c| normalize_col(Expr::Column(c.clone()), &input))
-                    .collect::<Result<Vec<_>>>()?;
-
-                // Do not let duplicate columns to be added, some of the
-                // missing_cols may be already present but without the new
-                // projected alias.
-                missing_exprs.retain(|e| !expr.contains(e));
-                if is_distinct {
-                    Self::ambiguous_distinct_check(&missing_exprs, missing_cols, &expr)?;
+                let mut normalizer = ColumnNormalizer::new(&input);
+                let mut missing_exprs = vec![];
+                for column in missing_cols {
+                    let mut value = normalizer.resolve(column.clone())?;
+                    if expr.contains(&value) {
+                        continue;
+                    }
+                    if is_distinct {
+                        Self::ambiguous_distinct_check(
+                            std::slice::from_ref(&value),
+                            missing_cols,
+                            &expr,
+                        )?;
+                    }
+                    // Reference the projected sort value instead of evaluating
+                    // a merged key again above a projection hiding its inputs.
+                    let conflicts = matches!(&value, Expr::Column(c) if c.relation.is_some()
+                        && matches!(schema.qualified_field_with_unqualified_name(&c.name), Ok((None, _))));
+                    if !matches!(value, Expr::Column(_)) || conflicts {
+                        let mut name = format!("__sort_{}", sort_aliases.len());
+                        while schema.has_column_with_unqualified_name(&name)
+                            || input.schema().has_column_with_unqualified_name(&name)
+                        {
+                            name.push('_');
+                        }
+                        sort_aliases.insert(column.clone(), Column::from_name(&name));
+                        value = value.alias(name);
+                    }
+                    missing_exprs.push(value);
                 }
                 expr.extend(missing_exprs);
                 project(Arc::unwrap_or_clone(input), expr)
@@ -753,6 +771,7 @@ impl LogicalPlanBuilder {
                             (*input_plan).clone(),
                             missing_cols,
                             is_distinct,
+                            sort_aliases,
                         )
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -825,7 +844,7 @@ impl LogicalPlanBuilder {
         sorts: impl IntoIterator<Item = impl Into<SortExpr>> + Clone,
         fetch: Option<usize>,
     ) -> Result<Self> {
-        let sorts = rewrite_sort_cols_by_aggs(sorts, &self.plan)?;
+        let mut sorts = rewrite_sort_cols_by_aggs(sorts, &self.plan)?;
 
         let schema = self.plan.schema();
 
@@ -856,11 +875,22 @@ impl LogicalPlanBuilder {
         let new_expr = schema.columns().into_iter().map(Expr::Column).collect();
 
         let is_distinct = false;
+        let mut sort_aliases = HashMap::new();
         let plan = Self::add_missing_columns(
             Arc::unwrap_or_clone(self.plan),
             &missing_cols,
             is_distinct,
+            &mut sort_aliases,
         )?;
+        if !sort_aliases.is_empty() {
+            let replacements = sort_aliases.iter().collect();
+            for sort in &mut sorts {
+                sort.expr = crate::expr_rewriter::replace_col(
+                    std::mem::take(&mut sort.expr),
+                    &replacements,
+                )?;
+            }
+        }
 
         let sort_plan = LogicalPlan::Sort(Sort {
             expr: normalize_sorts(sorts, &plan)?,
@@ -1060,11 +1090,8 @@ impl LogicalPlanBuilder {
         }
 
         let filter = if let Some(expr) = filter {
-            let filter = normalize_col_with_schemas_and_ambiguity_check(
-                expr,
-                &[&[self.schema(), right.schema()]],
-                &[],
-            )?;
+            let filter =
+                ColumnNormalizer::new(&self.plan).normalize_join_filter(&right, expr)?;
             Some(filter)
         } else {
             None
@@ -1182,74 +1209,71 @@ impl LogicalPlanBuilder {
         join_type: JoinType,
         using_keys: Vec<Column>,
     ) -> Result<Self> {
-        let left_keys: Vec<Column> = using_keys
-            .clone()
-            .into_iter()
-            .map(|c| Self::normalize(&self.plan, c))
-            .collect::<Result<_>>()?;
-        let right_keys: Vec<Column> = using_keys
-            .into_iter()
-            .map(|c| Self::normalize(&right, c))
-            .collect::<Result<_>>()?;
-
-        let on: Vec<(_, _)> = left_keys.into_iter().zip(right_keys).collect();
-        let mut join_on: Vec<(Expr, Expr)> = vec![];
-        let mut filters: Option<Expr> = None;
-        for (l, r) in &on {
-            if self.plan.schema().has_column(l)
-                && right.schema().has_column(r)
-                && can_hash(
-                    datafusion_common::ExprSchema::field_from_column(
-                        self.plan.schema(),
-                        l,
-                    )?
-                    .data_type(),
-                )
-            {
-                join_on.push((Expr::Column(l.clone()), Expr::Column(r.clone())));
-            } else if self.plan.schema().has_column(l)
-                && right.schema().has_column(r)
-                && can_hash(
-                    datafusion_common::ExprSchema::field_from_column(
-                        self.plan.schema(),
-                        r,
-                    )?
-                    .data_type(),
-                )
-            {
-                join_on.push((Expr::Column(r.clone()), Expr::Column(l.clone())));
-            } else {
-                let expr = binary_expr(
-                    Expr::Column(l.clone()),
-                    Operator::Eq,
-                    Expr::Column(r.clone()),
-                );
-                match filters {
-                    None => filters = Some(expr),
-                    Some(filter_expr) => filters = Some(and(expr, filter_expr)),
-                }
-            }
+        if using_keys.is_empty() {
+            return plan_err!("USING requires at least one join key");
         }
+        let (left, right) = self.using_inputs(right, &using_keys)?;
+        let on = left.resolve_using_keys(&right, using_keys)?;
+        let join = Join::try_new(
+            left.plan,
+            Arc::new(right),
+            on,
+            None,
+            join_type,
+            JoinConstraint::Using,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        Ok(Self::new(LogicalPlan::Join(join)))
+    }
 
-        if join_on.is_empty() {
-            let join = Self::from(self.plan).cross_join(right)?;
-            join.filter(filters.ok_or_else(|| {
-                internal_datafusion_err!("filters should not be None here")
-            })?)
-        } else {
-            let join = Join::try_new(
-                self.plan,
-                Arc::new(right),
-                join_on,
-                filters,
-                join_type,
-                JoinConstraint::Using,
-                NullEquality::NullEqualsNothing,
-                false, // null_aware
-            )?;
+    fn using_inputs(
+        self,
+        right: LogicalPlan,
+        keys: &[Column],
+    ) -> Result<(Self, LogicalPlan)> {
+        let left = self.qualify_using_input(right.schema(), keys)?;
+        let right = Self::from(right)
+            .qualify_using_input(left.schema(), keys)?
+            .build()?;
+        Ok((left, right))
+    }
 
-            Ok(Self::new(LogicalPlan::Join(join)))
+    // An anonymous derived table may expose a computed USING key as an
+    // unqualified field. Give that input a distinct identity before the join
+    // schema combines it with a same-named field from the other side.
+    fn qualify_using_input(self, other: &DFSchema, keys: &[Column]) -> Result<Self> {
+        if !self.schema().iter().any(|(q, _)| q.is_none())
+            || !keys.iter().any(|k| {
+                matches!(
+                    self.schema().qualified_field_with_unqualified_name(&k.name),
+                    Ok((None, _))
+                )
+            })
+        {
+            return Ok(self);
         }
+        let mut alias = UNNAMED_TABLE.to_owned();
+        while other
+            .iter()
+            .any(|(q, _)| q.is_some_and(|q| q.table() == alias))
+        {
+            alias.push('_');
+        }
+        self.alias(TableReference::bare(alias))
+    }
+
+    fn resolve_using_keys(
+        &self,
+        right: &LogicalPlan,
+        using_keys: Vec<Column>,
+    ) -> Result<Vec<(Expr, Expr)>> {
+        let mut left_keys = ColumnNormalizer::new(&self.plan);
+        let mut right_keys = ColumnNormalizer::new(right);
+        using_keys
+            .into_iter()
+            .map(|key| Ok((left_keys.resolve(key.clone())?, right_keys.resolve(key)?)))
+            .collect()
     }
 
     /// Apply a cross join
@@ -1960,60 +1984,107 @@ fn project_with_validation(
     schema: Option<&DFSchemaRef>,
 ) -> Result<LogicalPlan> {
     let mut projected_expr = vec![];
+    let mut merged_keys = vec![];
     let mut has_wildcard = false;
+    let mut normalizer = ColumnNormalizer::new(&plan);
+    let mut item_count = 0;
     for (e, validate) in expr {
-        let e = e.into();
-        match e {
+        item_count += 1;
+        let mut push_validated = |e: Expr, is_key: bool| -> Result<()> {
+            if !validate {
+                projected_expr.push(e);
+                return Ok(());
+            }
+            let expr = match e {
+                Expr::Column(c)
+                    if c.relation.is_none()
+                        && plan.schema().fields_with_unqualified_name(&c.name).len()
+                            > 1 =>
+                {
+                    merged_keys.push(projected_expr.len());
+                    let name = c.name.clone();
+                    match normalizer.resolve(c)? {
+                        column @ Expr::Column(_) => column,
+                        value => value.alias(name),
+                    }
+                }
+                e => {
+                    let e = normalizer.normalize(e)?;
+                    // Unparsing a wildcard beside an unrelated k must spell
+                    // out the merged expression: a bare k would be ambiguous.
+                    if is_key
+                        || matches!(&e, Expr::Alias(a) if a.relation.is_none()
+                        && matches!(a.expr.as_ref(), Expr::Case(_))
+                        && super::plan::UsingKey::name(&a.expr) == Some(a.name.as_str()))
+                    {
+                        merged_keys.push(projected_expr.len());
+                    }
+                    e
+                }
+            };
+            projected_expr.push(columnize_expr(expr, &plan)?);
+            Ok(())
+        };
+        match e.into() {
             SelectExpr::Wildcard(opt) => {
                 has_wildcard = true;
-                let expanded = expand_wildcard(plan.schema(), &plan, Some(&opt))?;
-
-                // If there is a REPLACE statement, replace that column with the given
-                // replace expression. Column name remains the same.
-                let expanded = if let Some(replace) = opt.replace {
-                    replace_columns(expanded, &replace)?
-                } else {
-                    expanded
-                };
-
-                for e in expanded {
-                    if validate {
-                        projected_expr
-                            .push(columnize_expr(normalize_col(e, &plan)?, &plan)?)
-                    } else {
-                        projected_expr.push(e)
-                    }
+                let (expanded, keys) =
+                    expand_wildcard_with_keys(plan.schema(), &plan, Some(&opt))?;
+                let mut keys = keys.into_iter().peekable();
+                for (i, expr) in apply_replace(expanded, opt.replace.as_ref())?
+                    .into_iter()
+                    .enumerate()
+                {
+                    push_validated(expr, keys.next_if_eq(&i).is_some())?;
                 }
             }
             SelectExpr::QualifiedWildcard(table_ref, opt) => {
                 has_wildcard = true;
                 let expanded =
                     expand_qualified_wildcard(&table_ref, plan.schema(), Some(&opt))?;
-
-                // If there is a REPLACE statement, replace that column with the given
-                // replace expression. Column name remains the same.
-                let expanded = if let Some(replace) = opt.replace {
-                    replace_columns(expanded, &replace)?
-                } else {
-                    expanded
-                };
-
-                for e in expanded {
-                    if validate {
-                        projected_expr
-                            .push(columnize_expr(normalize_col(e, &plan)?, &plan)?)
-                    } else {
-                        projected_expr.push(e)
-                    }
+                for expr in apply_replace(expanded, opt.replace.as_ref())? {
+                    push_validated(expr, false)?;
                 }
             }
-            SelectExpr::Expression(e) => {
-                if validate {
-                    projected_expr.push(columnize_expr(normalize_col(e, &plan)?, &plan)?)
-                } else {
-                    projected_expr.push(e)
-                }
+            SelectExpr::Expression(e) => push_validated(e, false)?,
+        }
+    }
+
+    // A single wildcard emits each qualified source at most once. Only
+    // computed keys can still collide with an unrelated same-named column.
+    if has_wildcard && item_count == 1 {
+        merged_keys.retain(|&i| !matches!(projected_expr[i], Expr::Column(_)));
+    }
+    if !merged_keys.is_empty() {
+        // DFSchema cannot contain both k and a.k. Only qualify the merged
+        // output when there is a second output with that name.
+        let mut counts = HashMap::new();
+        for expr in &projected_expr {
+            let (relation, name) = expr.qualified_name();
+            if relation.is_some() {
+                *counts.entry((relation, name.clone())).or_insert(0) += 1;
             }
+            *counts.entry((None, name)).or_insert(0) += 1;
+        }
+        let mut reserved = HashSet::new();
+        for idx in merged_keys {
+            let expr = &mut projected_expr[idx];
+            let output = expr.qualified_name();
+            if counts[&output] == 1 {
+                continue;
+            }
+            let (_, name) = output;
+            let mut qualifier = UNNAMED_TABLE.to_owned();
+            while plan.schema().has_column_with_qualified_name(
+                &TableReference::bare(qualifier.as_str()),
+                &name,
+            ) || !reserved.insert((qualifier.clone(), name.clone()))
+            {
+                qualifier.push('_');
+            }
+            *expr = std::mem::take(expr)
+                .unalias()
+                .alias_qualified(Some(TableReference::bare(qualifier)), name);
         }
     }
 
@@ -2039,6 +2110,16 @@ fn project_with_validation(
     Projection::try_new(projected_expr, Arc::new(plan)).map(LogicalPlan::Projection)
 }
 
+fn apply_replace(
+    expanded: Vec<Expr>,
+    replace: Option<&PlannedReplaceSelectItem>,
+) -> Result<Vec<Expr>> {
+    match replace {
+        Some(replace) => replace_columns(expanded, replace),
+        None => Ok(expanded),
+    }
+}
+
 /// If there is a REPLACE statement in the projected expression in the form of
 /// "REPLACE (some_column_within_an_expr AS some_column)", this function replaces
 /// that column with the given replace expression. Column name remains the same.
@@ -2048,7 +2129,7 @@ fn replace_columns(
     replace: &PlannedReplaceSelectItem,
 ) -> Result<Vec<Expr>> {
     for expr in exprs.iter_mut() {
-        if let Expr::Column(Column { name, .. }) = expr
+        if let Expr::Column(Column { name, .. }) | Expr::Alias(Alias { name, .. }) = expr
             && let Some((_, new_expr)) = replace
                 .items()
                 .iter()

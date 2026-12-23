@@ -262,6 +262,27 @@ async fn join_using_uppercase_column() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn unparse_merged_using_key() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE a(k INT) AS VALUES (1), (2)").await?;
+    ctx.sql("CREATE TABLE b(k INT) AS VALUES (2), (4)").await?;
+    ctx.sql("CREATE TABLE c(k INT) AS VALUES (4), (5)").await?;
+
+    for sql in [
+        "SELECT k, b.k FROM a FULL JOIN b USING (k) FULL JOIN c USING (k) ORDER BY 1",
+        "SELECT k, b.k, c.k FROM a LEFT JOIN (b JOIN c USING (k)) USING (k) ORDER BY 1",
+        "SELECT k, b.k FROM a FULL JOIN b USING (k) ORDER BY a.k NULLS FIRST LIMIT 1",
+    ] {
+        let df = ctx.sql(sql).await?;
+        let unparsed = plan_to_sql(df.logical_plan())?.to_string();
+        let expected = df.collect().await?;
+        let actual = ctx.sql(&unparsed).await?.collect().await?;
+        assert_eq!(actual, expected, "{unparsed}");
+    }
+    Ok(())
+}
+
 // Issue #17359: https://github.com/apache/datafusion/issues/17359
 #[tokio::test]
 async fn unparse_cross_join() -> Result<()> {

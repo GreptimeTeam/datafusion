@@ -155,14 +155,15 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     .build()
             }
             JoinConstraint::Natural => {
-                let left_cols: HashSet<&String> =
+                let mut left_cols: HashSet<&String> =
                     left.schema().fields().iter().map(|f| f.name()).collect();
                 let keys: Vec<Column> = right
                     .schema()
                     .fields()
                     .iter()
                     .map(|f| f.name())
-                    .filter(|f| left_cols.contains(f))
+                    // A nested USING join retains both source fields in its schema.
+                    .filter(|f| left_cols.remove(f))
                     .map(Column::from_name)
                     .collect();
                 if keys.is_empty() {

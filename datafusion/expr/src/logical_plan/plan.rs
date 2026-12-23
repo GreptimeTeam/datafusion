@@ -31,7 +31,7 @@ use super::invariants::{
 };
 use crate::builder::{unique_field_aliases, unnest_with_options};
 use crate::expr::{
-    Alias, Placeholder, Sort as SortExpr, WindowFunction, WindowFunctionParams,
+    Alias, Case, Placeholder, Sort as SortExpr, WindowFunction, WindowFunctionParams,
     intersect_metadata_for_union,
 };
 use crate::expr_rewriter::{
@@ -41,9 +41,9 @@ use crate::logical_plan::display::{GraphvizVisitor, IndentVisitor};
 use crate::logical_plan::extension::UserDefinedLogicalNode;
 use crate::logical_plan::{DmlStatement, Statement, WriteOp};
 use crate::utils::{
-    check_aggregate_and_window_nesting, enumerate_grouping_sets, exprlist_to_fields,
-    find_out_reference_exprs, grouping_set_expr_count, grouping_set_to_exprlist,
-    merge_schema, split_conjunction,
+    check_aggregate_and_window_nesting, enumerate_grouping_sets, expr_to_columns,
+    exprlist_to_fields, find_out_reference_exprs, grouping_set_expr_count,
+    grouping_set_to_exprlist, merge_schema, split_conjunction,
 };
 use crate::{
     BinaryExpr, CreateMemoryTable, CreateView, Execute, Expr, ExprSchemable, GroupingSet,
@@ -325,6 +325,88 @@ impl<'a> TreeNodeContainer<'a, Self> for LogicalPlan {
     }
 }
 
+/// Index each source column once. A name alone cannot distinguish two
+/// independent USING joins on the same key in a single FROM clause.
+#[derive(Default)]
+pub(crate) struct UsingKeys {
+    pub(crate) groups: Vec<UsingKey>,
+    by_source: HashMap<Column, usize>,
+}
+
+impl UsingKeys {
+    pub(crate) fn resolve(&self, columns: &[Column]) -> Option<&Expr> {
+        let index = self.by_source.get(columns.first()?)?;
+        let group = &self.groups[*index];
+        (columns.len() == group.columns.len()
+            && columns.iter().all(|c| self.by_source.get(c) == Some(index)))
+        .then_some(&group.value)
+    }
+}
+
+/// A USING key has one value in an unqualified reference, while its
+/// constituent columns remain independently addressable by qualifier.
+pub(crate) struct UsingKey {
+    pub(crate) columns: Vec<Column>,
+    pub(crate) value: Expr,
+    pub(crate) join_type: JoinType,
+}
+
+impl UsingKey {
+    /// Columns, possibly coerced, and the coalescing CASE built below are
+    /// the only expressions that can represent a single USING key.
+    pub(super) fn name(expr: &Expr) -> Option<&str> {
+        match expr {
+            Expr::Column(c) => Some(&c.name),
+            Expr::Cast(cast) => Self::name(&cast.expr),
+            Expr::Case(Case {
+                expr: None,
+                when_then_expr,
+                else_expr: Some(last),
+            }) => {
+                let name = Self::name(last)?;
+                when_then_expr
+                    .iter()
+                    .all(|(test, value)| {
+                        matches!(test.as_ref(), Expr::IsNotNull(arg) if arg == value)
+                            && Self::name(value) == Some(name)
+                    })
+                    .then_some(name)
+            }
+            _ => None,
+        }
+    }
+
+    fn sources(left: &Expr, right: &Expr) -> Result<HashSet<Column>> {
+        let mut columns = HashSet::with_capacity(2);
+        for key in [left, right] {
+            if let Some(column) = key.get_as_join_column() {
+                columns.insert(column.clone());
+            } else if Self::name(key).is_some() {
+                // A chained FULL JOIN compares the merged key of its input.
+                expr_to_columns(key, &mut columns)?;
+            } else {
+                return internal_err!("Invalid join key. Expected column, found {key:?}");
+            }
+        }
+        Ok(columns)
+    }
+
+    fn coalesce(left: &Expr, right: &Expr) -> Expr {
+        // Keep a chain of FULL joins linear instead of duplicating the
+        // previous CASE in both WHEN and THEN on every join.
+        let (mut branches, last) = match left {
+            Expr::Case(Case {
+                expr: None,
+                when_then_expr,
+                else_expr: Some(last),
+            }) => (when_then_expr.clone(), last.clone()),
+            _ => (vec![], Box::new(left.clone())),
+        };
+        branches.push((Box::new(last.as_ref().clone().is_not_null()), last));
+        Expr::Case(Case::new(None, branches, Some(Box::new(right.clone()))))
+    }
+}
+
 impl LogicalPlan {
     /// Get a reference to the logical plan's schema
     pub fn schema(&self) -> &DFSchemaRef {
@@ -501,29 +583,87 @@ impl LogicalPlan {
                 ..
             }) = plan
             {
-                // The join keys in using-join must be columns.
-                let columns =
-                    on.iter().try_fold(HashSet::new(), |mut accumu, (l, r)| {
-                        let Some(l) = l.get_as_join_column() else {
-                            return internal_err!(
-                                "Invalid join key. Expected column, found {l:?}"
-                            );
-                        };
-                        let Some(r) = r.get_as_join_column() else {
-                            return internal_err!(
-                                "Invalid join key. Expected column, found {r:?}"
-                            );
-                        };
-                        accumu.insert(l.to_owned());
-                        accumu.insert(r.to_owned());
-                        Result::<_, DataFusionError>::Ok(accumu)
-                    })?;
+                let mut columns = HashSet::with_capacity(on.len() * 2);
+                for (l, r) in on {
+                    columns.extend(UsingKey::sources(l, r)?);
+                }
                 using_columns.push(columns);
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
 
         Ok(using_columns)
+    }
+
+    /// Resolve keys only across operators that preserve the joined columns.
+    /// A projection or table alias starts a new scope, even if it reuses names.
+    pub(crate) fn using_keys(&self) -> Result<UsingKeys> {
+        let mut keys = UsingKeys::default();
+        let mut output_columns = None;
+        self.apply(|plan| {
+            let (on, join_type) = match plan {
+                Self::Join(join)
+                    if join.join_constraint == JoinConstraint::Using
+                        && matches!(
+                            join.join_type,
+                            JoinType::Left
+                                | JoinType::Right
+                                | JoinType::Inner
+                                | JoinType::Full
+                        ) =>
+                {
+                    (&join.on, join.join_type)
+                }
+                Self::Join(_)
+                | Self::Filter(_)
+                | Self::Sort(_)
+                | Self::Limit(_)
+                | Self::Repartition(_)
+                | Self::Window(_)
+                | Self::Distinct(Distinct::All(_)) => {
+                    return Ok(TreeNodeRecursion::Continue);
+                }
+                _ => return Ok(TreeNodeRecursion::Jump),
+            };
+            // Semi and anti joins can hide an entire input. Index the visible
+            // columns once to avoid scanning the schema for each NATURAL key.
+            let visible = output_columns.get_or_insert_with(|| {
+                self.schema().columns().into_iter().collect::<HashSet<_>>()
+            });
+            for (left, right) in on {
+                let mut columns = UsingKey::sources(left, right)?;
+                columns.retain(|c| visible.contains(c));
+                if columns.len() < 2 {
+                    continue;
+                }
+                // Visit the outer join first. Its operands already refer to the
+                // merged inputs. Absorb any remaining source columns from each
+                // child without replacing the value chosen by the parent.
+                let index = columns
+                    .iter()
+                    .find_map(|c| keys.by_source.get(c).copied())
+                    .unwrap_or_else(|| {
+                        let value = match join_type {
+                            JoinType::Full => UsingKey::coalesce(left, right),
+                            JoinType::Right => right.clone(),
+                            _ => left.clone(),
+                        };
+                        keys.groups.push(UsingKey {
+                            columns: Vec::with_capacity(columns.len()),
+                            value,
+                            join_type,
+                        });
+                        keys.groups.len() - 1
+                    });
+                for column in columns {
+                    if keys.by_source.insert(column.clone(), index).is_none() {
+                        keys.groups[index].columns.push(column);
+                    }
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(keys)
     }
 
     /// returns the first output expression of this `LogicalPlan` node.
