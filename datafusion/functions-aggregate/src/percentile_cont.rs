@@ -440,7 +440,9 @@ where
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
         let array = states[0].as_list::<i32>();
-        self.update_batch(&[array.value(0)])?;
+        for values in array.iter().flatten() {
+            self.update_batch(&[values])?;
+        }
         Ok(())
     }
 
@@ -917,6 +919,20 @@ mod tests {
             err.contains("not present in the window"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn merge_batch_merges_all_list_rows() {
+        let states: ArrayRef =
+            Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([
+                Some(vec![Some(1.0), Some(2.0)]),
+                Some(vec![Some(3.0), Some(4.0), Some(5.0)]),
+            ]));
+
+        let mut acc = PercentileContAccumulator::<Float64Type>::new(0.5);
+        acc.merge_batch(&[states]).unwrap();
+
+        assert_eq!(acc.evaluate().unwrap(), ScalarValue::Float64(Some(3.0)));
     }
 
     #[test]
