@@ -10567,7 +10567,7 @@ mod tests {
     }
 
     #[test]
-    fn test_new_default_list_preserves_field() {
+    fn test_new_default_list_preserves_field() -> Result<()> {
         for nullable in [false, true] {
             let field = Arc::new(
                 Field::new("element", DataType::Int64, nullable)
@@ -10577,11 +10577,12 @@ mod tests {
                 DataType::List(Arc::clone(&field)),
                 DataType::LargeList(field),
             ] {
-                let value = ScalarValue::new_default(&data_type).unwrap();
+                let value = ScalarValue::new_default(&data_type)?;
                 assert_eq!(value.data_type(), data_type);
                 assert!(!value.is_null());
             }
         }
+        Ok(())
     }
 
     #[test]

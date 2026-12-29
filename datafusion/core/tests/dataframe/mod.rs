@@ -20,13 +20,14 @@ mod dataframe_functions;
 mod describe;
 
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, DictionaryArray, FixedSizeListArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, FixedSizeListArray,
     FixedSizeListBuilder, Float16Array, Float32Array, Float64Array, Int8Array,
     Int16Array, Int32Array, Int32Builder, Int64Array, LargeListArray, ListArray,
     ListBuilder, RecordBatch, StringArray, StringBuilder, StructBuilder, UInt8Array,
     UInt16Array, UInt32Array, UInt32Builder, UInt64Array, UnionArray, record_batch,
 };
-use arrow::buffer::ScalarBuffer;
+use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+use arrow::compute::cast as arrow_cast;
 use arrow::datatypes::{
     DataType, Field, Float32Type, Int32Type, Schema, UInt64Type, UnionFields, UnionMode,
 };
@@ -67,8 +68,9 @@ use datafusion::test_util::{
 use datafusion_catalog::TableProvider;
 use datafusion_common::test_util::{batches_to_sort_string, batches_to_string};
 use datafusion_common::{
-    Constraint, Constraints, DFSchema, DataFusionError, ScalarValue, SchemaError,
-    TableReference, UnnestOptions, assert_contains, internal_datafusion_err,
+    Constraint, Constraints, DFSchema, DataFusionError, RecursionUnnestOption,
+    ScalarValue, SchemaError, TableReference, UnnestOptions, assert_contains,
+    internal_datafusion_err,
 };
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_datasource::file_format::format_as_file_type;
@@ -78,10 +80,11 @@ use datafusion_expr::expr::{GroupingSet, NullTreatment, Sort, WindowFunction};
 use datafusion_expr::var_provider::{VarProvider, VarType};
 use datafusion_expr::{
     CreateMemoryTable, CreateView, DdlStatement, Expr, ExprFunctionExt, ExprSchemable,
-    LogicalPlan, LogicalPlanBuilder, ScalarFunctionImplementation, SortExpr, TableType,
-    WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition, cast, col,
-    create_udf, exists, in_subquery, lambda, lambda_var, lit, out_ref_col, placeholder,
-    scalar_subquery, when, wildcard,
+    LogicalPlan, LogicalPlanBuilder, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarFunctionImplementation, ScalarUDF, ScalarUDFImpl, Signature, SortExpr,
+    TableType, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
+    cast, col, create_udf, exists, in_subquery, lambda, lambda_var, lit, out_ref_col,
+    placeholder, scalar_subquery, when, wildcard,
 };
 use datafusion_physical_expr::Partitioning;
 use datafusion_physical_expr::aggregate::AggregateExprBuilder;
@@ -4340,11 +4343,6 @@ async fn unnest_dict_encoded_columns() -> Result<()> {
 async fn unnest_list_item_metadata(
     #[case] list_type: fn(Arc<Field>) -> DataType,
 ) -> Result<()> {
-    use arrow::array::BinaryArray;
-    use arrow::buffer::OffsetBuffer;
-    use arrow::compute::cast;
-    use datafusion_common::RecursionUnnestOption;
-
     let item = Arc::new(Field::new("wkb", DataType::Binary, false).with_metadata(
         HashMap::from([
             ("ARROW:extension:name".into(), "geoarrow.wkb".into()),
@@ -4363,7 +4361,7 @@ async fn unnest_list_item_metadata(
         Arc::clone(&values),
         None,
     );
-    let lists = cast(&lists, &list_type(Arc::clone(&item)))?;
+    let lists = arrow_cast(&lists, &list_type(Arc::clone(&item)))?;
     let nested_item = Arc::new(
         Field::new("lists", lists.data_type().clone(), false)
             .with_metadata(HashMap::from([("custom".into(), "nested item".into())])),
@@ -4374,7 +4372,7 @@ async fn unnest_list_item_metadata(
         Arc::clone(&lists),
         None,
     );
-    let nested = cast(&nested, &list_type(Arc::clone(&nested_item)))?;
+    let nested = arrow_cast(&nested, &list_type(Arc::clone(&nested_item)))?;
     let schema = Arc::new(Schema::new(vec![
         Field::new("input", nested.data_type().clone(), false)
             .with_metadata(HashMap::from([("custom".into(), "container".into())])),
@@ -4421,11 +4419,6 @@ async fn unnest_list_item_metadata(
 
 #[tokio::test]
 async fn unnest_list_item_metadata_in_udf() -> Result<()> {
-    use arrow::buffer::OffsetBuffer;
-    use datafusion_expr::{
-        ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    };
-
     #[derive(Debug, PartialEq, Eq, Hash)]
     struct RequireItemMetadata(Signature);
 
@@ -4496,6 +4489,21 @@ async fn unnest_list_item_metadata_in_udf() -> Result<()> {
         assert_eq!(batches[0].schema().field(0), &expected_field);
         assert_eq!(batches[0].column(0), &values);
     }
+
+    let df = ctx
+        .sql(
+            "SELECT require_item_metadata(input[1]) AS output, \
+                require_item_metadata(input[3]) AS missing FROM t",
+        )
+        .await?;
+    assert_eq!(df.schema().field(0).as_ref(), &expected_field);
+    let batches = df.collect().await?;
+    assert_eq!(batches[0].schema().field(0), &expected_field);
+    assert_eq!(
+        batches[0].column(0).as_ref(),
+        &Int32Array::from(vec![1]) as &dyn Array
+    );
+    assert!(batches[0].column(1).is_null(0));
     Ok(())
 }
 
@@ -4642,7 +4650,7 @@ async fn unnest_outer_list_of_struct() -> Result<()> {
     ]);
     let struct_field =
         Arc::new(Field::new("item", struct_values.data_type().clone(), true));
-    let offsets = arrow::buffer::OffsetBuffer::<i32>::from_lengths([2, 1, 0, 0]);
+    let offsets = OffsetBuffer::<i32>::from_lengths([2, 1, 0, 0]);
     let validity = arrow::buffer::NullBuffer::from(vec![true, true, true, false]);
     let people = ListArray::new(
         struct_field,

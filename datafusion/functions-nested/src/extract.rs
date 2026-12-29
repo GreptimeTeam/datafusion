@@ -22,10 +22,10 @@ use arrow::array::{
     MutableArrayData, NullArray, OffsetSizeTrait,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow::datatypes::DataType;
 use arrow::datatypes::DataType::{
     FixedSizeList, LargeList, LargeListView, List, ListView, Null,
 };
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cast::as_large_list_array;
 use datafusion_common::cast::as_list_array;
 use datafusion_common::cast::{
@@ -38,8 +38,8 @@ use datafusion_common::{
     utils::take_function_args,
 };
 use datafusion_expr::{
-    ArrayFunctionArgument, ArrayFunctionSignature, Expr, ScalarFunctionArgs,
-    TypeSignature,
+    ArrayFunctionArgument, ArrayFunctionSignature, Expr, ReturnFieldArgs,
+    ScalarFunctionArgs, TypeSignature,
 };
 use datafusion_expr::{
     ColumnarValue, Documentation, ScalarUDFImpl, Signature, Volatility,
@@ -166,6 +166,19 @@ impl ScalarUDFImpl for ArrayElement {
             List(field) | LargeList(field) => Ok(field.data_type().clone()),
             arg_type => plan_err!("{} does not support type {arg_type}", self.name()),
         }
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let field = match args.arg_fields[0].data_type() {
+            List(item) | LargeList(item) => item
+                .as_ref()
+                .clone()
+                .with_name(self.name())
+                .with_nullable(true),
+            Null => Field::new(self.name(), Null, true),
+            other => return plan_err!("{} does not support type {other}", self.name()),
+        };
+        Ok(Arc::new(field))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -1129,7 +1142,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Int32Type};
     use datafusion_common::{Column, DFSchema, Result, assert_batches_eq};
     use datafusion_expr::expr::ScalarFunction;
-    use datafusion_expr::{Expr, ExprSchemable};
+    use datafusion_expr::{Expr, ExprSchemable, ReturnFieldArgs};
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -1186,6 +1199,31 @@ mod tests {
             ExprSchemable::get_type(&udf_expr, &schema).unwrap(),
             fixed_size_list_type
         );
+    }
+
+    #[test]
+    fn test_array_element_preserves_item_metadata() -> Result<()> {
+        let item = Arc::new(Field::new("item", DataType::Binary, false).with_metadata(
+            HashMap::from([("ARROW:extension:name".into(), "example".into())]),
+        ));
+        for ty in [
+            DataType::List(Arc::clone(&item)),
+            DataType::LargeList(Arc::clone(&item)),
+        ] {
+            let fields = [
+                Arc::new(Field::new("events", ty, false)),
+                Arc::new(Field::new("index", DataType::Int64, false)),
+            ];
+            let out = array_element_udf().return_field_from_args(ReturnFieldArgs {
+                arg_fields: &fields,
+                scalar_arguments: &[None, None],
+            })?;
+            assert_eq!(out.metadata(), item.metadata());
+            assert_eq!(out.data_type(), item.data_type());
+            // Out-of-bounds access is nullable even for non-null items.
+            assert!(out.is_nullable());
+        }
+        Ok(())
     }
 
     #[test]
