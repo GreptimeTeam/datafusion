@@ -124,7 +124,7 @@ impl TestContext {
 
         if matches!(
             relative_path.file_name().and_then(|name| name.to_str()),
-            Some("cast_extension_type_metadata.slt")
+            Some("cast_extension_type_metadata.slt" | "array_transform.slt")
         ) {
             state_builder =
                 state_builder.with_type_planner(Arc::new(SqlLogicTestTypePlanner));
