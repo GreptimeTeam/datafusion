@@ -373,6 +373,46 @@ impl Debug for ConsumingInputStreamsState {
     }
 }
 
+#[derive(Debug, Default)]
+struct RepartitionOutputs {
+    state: RepartitionExecState,
+    skipped: datafusion_common::HashSet<usize>,
+}
+
+// A parent (e.g. a hash join with an empty build partition) can drop an
+// output without polling it. In that case no stream ever takes ownership of
+// its receiver, and the plan would retain queued batches and spill files.
+struct PendingOutput {
+    outputs: Option<Arc<Mutex<RepartitionOutputs>>>,
+    partition: usize,
+    count: usize,
+}
+
+impl Drop for PendingOutput {
+    fn drop(&mut self) {
+        let Some(outputs) = &self.outputs else {
+            return;
+        };
+        let mut outputs = outputs.lock();
+        if let RepartitionExecState::ConsumingInputStreams(state) = &mut outputs.state {
+            let channel = state.channels.remove(&self.partition);
+            drop(outputs);
+            drop(channel);
+        } else if self.partition < self.count
+            && outputs.skipped.insert(self.partition)
+            && outputs.skipped.len() == self.count
+        {
+            // No first poll will ever consume the eagerly created inputs.
+            let inputs = std::mem::replace(
+                &mut outputs.state,
+                RepartitionExecState::InputStreamsInitialized(Vec::new()),
+            );
+            drop(outputs);
+            drop(inputs);
+        }
+    }
+}
+
 /// Inner state of [`RepartitionExec`].
 #[derive(Default)]
 enum RepartitionExecState {
@@ -1411,7 +1451,7 @@ pub struct RepartitionExec {
     input: Arc<dyn ExecutionPlan>,
     /// Inner state that is initialized when the parent calls .execute() on this node
     /// and consumed as soon as the parent starts consuming this node.
-    state: Arc<Mutex<RepartitionExecState>>,
+    state: Arc<Mutex<RepartitionOutputs>>,
     /// Execution metrics
     metrics: ExecutionPlanMetricsSet,
     /// Boolean flag to decide whether to preserve ordering. If true means
@@ -1648,9 +1688,8 @@ impl ExecutionPlan for RepartitionExec {
         // Get existing ordering to use for merging
         let sort_exprs = self.sort_exprs().cloned();
 
-        let state = Arc::clone(&self.state);
-        if let Some(mut state) = state.try_lock() {
-            state.ensure_input_streams_initialized(
+        if let Some(mut outputs) = self.state.try_lock() {
+            outputs.state.ensure_input_streams_initialized(
                 &input,
                 &metrics,
                 partitioning.partition_count(),
@@ -1660,11 +1699,23 @@ impl ExecutionPlan for RepartitionExec {
 
         let num_input_partitions = input.output_partitioning().partition_count();
 
+        let mut pending = PendingOutput {
+            outputs: Some(Arc::clone(&self.state)),
+            partition,
+            count: partitioning.partition_count(),
+        };
         let stream = futures::stream::once(async move {
             // lock scope
             let (rx, reservation, spill_readers, abort_helper) = {
                 // lock mutexes
-                let mut state = state.lock();
+                let outputs = pending.outputs.take().expect("first poll");
+                let mut outputs = outputs.lock();
+                let RepartitionOutputs { state, skipped } = &mut *outputs;
+                if skipped.contains(&partition) {
+                    return internal_err!(
+                        "Repartition output {partition} already dropped"
+                    );
+                }
                 let state = state.consume_input_streams(
                     &input,
                     &metrics,
@@ -1675,6 +1726,10 @@ impl ExecutionPlan for RepartitionExec {
                     spill_manager.clone(),
                 )?;
 
+                let abandoned = skipped
+                    .drain()
+                    .filter_map(|p| state.channels.remove(&p))
+                    .collect::<Vec<_>>();
                 // now return stream for the specified *output* partition which will
                 // read from the channel
                 let PartitionChannels {
@@ -1682,17 +1737,15 @@ impl ExecutionPlan for RepartitionExec {
                     reservation,
                     spill_readers,
                     ..
-                } = state
-                    .channels
-                    .remove(&partition)
-                    .expect("partition not used yet");
-
-                (
-                    rx,
-                    reservation,
-                    spill_readers,
-                    Arc::clone(&state.abort_helper),
-                )
+                } = state.channels.remove(&partition).ok_or_else(|| {
+                    internal_datafusion_err!(
+                        "Repartition output {partition} already taken"
+                    )
+                })?;
+                let abort_helper = Arc::clone(&state.abort_helper);
+                drop(outputs);
+                drop(abandoned);
+                (rx, reservation, spill_readers, abort_helper)
             };
 
             trace!(
@@ -3596,6 +3649,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drop_unpolled_output_releases_queued_batches() -> Result<()> {
+        for drop_before_start in [true, false] {
+            let ctx = Arc::new(TaskContext::default());
+            let input = Arc::new(make_barrier_exec());
+            let exec = RepartitionExec::try_new(
+                Arc::clone(&input) as Arc<dyn ExecutionPlan>,
+                Partitioning::RoundRobinBatch(2),
+            )?;
+            let mut skipped = Some(exec.execute(0, Arc::clone(&ctx))?);
+            let active = exec.execute(1, Arc::clone(&ctx))?;
+            if drop_before_start {
+                drop(skipped.take());
+            }
+            let (_, batches) = tokio::join!(input.wait(), crate::common::collect(active));
+            assert_eq!(str_batches_to_vec(&batches?).len(), 4);
+            drop(skipped);
+            // A Union can keep the plan alive long after this window completed.
+            assert_eq!(ctx.memory_pool().reserved(), 0);
+            drop(exec);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn robin_repartition_with_dropping_output_stream() {
         let task_ctx = Arc::new(TaskContext::default());
         let partitioning = Partitioning::RoundRobinBatch(2);
@@ -3750,6 +3827,34 @@ mod tests {
         // requires the input to wait at least once)
         let schema = batch1.schema();
         BarrierExec::new(vec![vec![batch1, batch2], vec![batch3, batch4]], schema)
+    }
+
+    #[tokio::test]
+    async fn all_outputs_skipped_release_inputs() -> Result<()> {
+        let ctx = Arc::new(TaskContext::default());
+        let input = Arc::new(BlockingExec::new(test_schema(false), 2));
+        let refs = input.refs();
+        let exec = RepartitionExec::try_new(input, Partitioning::RoundRobinBatch(2))?;
+        drop(exec.execute(0, Arc::clone(&ctx))?);
+        assert_eq!(refs.strong_count(), 3);
+        drop(exec.execute(1, ctx)?);
+        assert_eq!(refs.strong_count(), 1);
+        drop(exec);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skipped_output_does_not_hide_input_error() -> Result<()> {
+        let ctx = Arc::new(TaskContext::default());
+        let input = MockExec::new(vec![exec_err!("bad input")], test_schema(false));
+        let exec =
+            RepartitionExec::try_new(Arc::new(input), Partitioning::RoundRobinBatch(2))?;
+        drop(exec.execute(0, Arc::clone(&ctx))?);
+        let err = crate::common::collect(exec.execute(1, ctx)?)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("bad input"));
+        Ok(())
     }
 
     #[tokio::test]
