@@ -23,8 +23,8 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use crate::expr::{Alias, Sort, Unnest};
-use crate::logical_plan::Projection;
-use crate::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder};
+use crate::logical_plan::{Projection, UsingKeys};
+use crate::{Expr, ExprSchemable, LogicalPlan};
 
 use datafusion_common::TableReference;
 use datafusion_common::config::ConfigOptions;
@@ -64,20 +64,97 @@ pub trait FunctionRewrite: Debug {
     ) -> Result<Transformed<Expr>>;
 }
 
-/// Recursively call `LogicalPlanBuilder::normalize` on all [`Column`] expressions
-/// in the `expr` expression tree.
+/// Recursively normalize all [`Column`] expressions in the `expr` expression tree.
 pub fn normalize_col(expr: Expr, plan: &LogicalPlan) -> Result<Expr> {
-    expr.transform(|expr| {
-        Ok({
-            if let Expr::Column(c) = expr {
-                let col = LogicalPlanBuilder::normalize(plan, c)?;
-                Transformed::yes(Expr::Column(col))
-            } else {
-                Transformed::no(expr)
+    ColumnNormalizer::new(plan).normalize(expr)
+}
+
+/// Reuses the plan's normalization context across expressions. Initialize it
+/// lazily so literals and already-qualified columns need no plan traversal.
+pub(crate) struct ColumnNormalizer<'a> {
+    plan: &'a LogicalPlan,
+    context: Option<(Vec<&'a DFSchema>, UsingKeys)>,
+}
+
+impl<'a> ColumnNormalizer<'a> {
+    pub(crate) fn new(plan: &'a LogicalPlan) -> Self {
+        Self {
+            plan,
+            context: None,
+        }
+    }
+
+    pub(crate) fn resolve(&mut self, column: Column) -> Result<Expr> {
+        if column.relation.is_some() {
+            return Ok(Expr::Column(column));
+        }
+        // Projected columns take precedence over the input's merged keys.
+        let input = match self.plan {
+            LogicalPlan::Projection(_) if self.plan.schema().has_column(&column) => {
+                return column
+                    .normalize_with_schemas_and_ambiguity_check(
+                        &[&[self.plan.schema()]],
+                        &[],
+                    )
+                    .map(Expr::Column);
             }
+            LogicalPlan::Projection(p) => p.input.as_ref(),
+            _ => self.plan,
+        };
+        let (fallback, keys) = match &mut self.context {
+            Some(context) => context,
+            context @ None => context
+                .insert((self.plan.fallback_normalize_schemas(), input.using_keys()?)),
+        };
+        if !keys.groups.is_empty()
+            && let Some(value) =
+                keys.resolve(&input.schema().columns_with_unqualified_name(&column.name))
+        {
+            return Ok(value.clone());
+        }
+        column
+            .normalize_with_schemas_and_ambiguity_check(
+                &[&[self.plan.schema()], fallback],
+                &[],
+            )
+            .map(Expr::Column)
+    }
+
+    pub(crate) fn normalize_join_filter(
+        &mut self,
+        right: &LogicalPlan,
+        expr: Expr,
+    ) -> Result<Expr> {
+        let mut rhs = ColumnNormalizer::new(right);
+        expr.transform(|expr| {
+            let Expr::Column(c) = expr else {
+                return Ok(Transformed::no(expr));
+            };
+            if c.relation.is_some() {
+                return Ok(Transformed::no(Expr::Column(c)));
+            }
+            let left_has = self.plan.schema().has_column(&c);
+            let right_has = right.schema().has_column(&c);
+            let value = match (left_has, right_has) {
+                (true, false) => self.resolve(c)?,
+                (false, true) => rhs.resolve(c)?,
+                _ => Expr::Column(c.normalize_with_schemas_and_ambiguity_check(
+                    &[&[self.plan.schema(), right.schema()]],
+                    &[],
+                )?),
+            };
+            Ok(Transformed::yes(value))
         })
-    })
-    .data()
+        .data()
+    }
+
+    pub(crate) fn normalize(&mut self, expr: Expr) -> Result<Expr> {
+        expr.transform(|expr| match expr {
+            Expr::Column(column) => self.resolve(column).map(Transformed::yes),
+            _ => Ok(Transformed::no(expr)),
+        })
+        .data()
+    }
 }
 
 /// See [`Column::normalize_with_schemas_and_ambiguity_check`] for usage
@@ -118,9 +195,10 @@ pub fn normalize_cols(
     exprs: impl IntoIterator<Item = impl Into<Expr>>,
     plan: &LogicalPlan,
 ) -> Result<Vec<Expr>> {
+    let mut normalizer = ColumnNormalizer::new(plan);
     exprs
         .into_iter()
-        .map(|e| normalize_col(e.into(), plan))
+        .map(|e| normalizer.normalize(e.into()))
         .collect()
 }
 
@@ -128,11 +206,13 @@ pub fn normalize_sorts(
     sorts: impl IntoIterator<Item = impl Into<Sort>>,
     plan: &LogicalPlan,
 ) -> Result<Vec<Sort>> {
+    let mut normalizer = ColumnNormalizer::new(plan);
     sorts
         .into_iter()
         .map(|e| {
             let sort = e.into();
-            normalize_col(sort.expr, plan)
+            normalizer
+                .normalize(sort.expr)
                 .map(|expr| Sort::new(expr, sort.asc, sort.nulls_first))
         })
         .collect()
@@ -382,7 +462,7 @@ mod test {
 
     use super::*;
     use crate::literal::lit_with_metadata;
-    use crate::{Cast, col, lit};
+    use crate::{Cast, LogicalPlanBuilder, col, lit};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::ScalarValue;
     use datafusion_common::tree_node::TreeNodeRewriter;
@@ -489,6 +569,29 @@ mod test {
         let expected = "Schema error: No field named b.\n\
             Valid fields are \"tableA\".a.";
         assert_eq!(error, expected);
+    }
+
+    #[test]
+    fn chained_using_preserves_source_columns() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
+        let scan = |name| crate::logical_plan::table_scan(Some(name), &schema, None);
+        let ab = scan("a")?
+            .join_using(scan("b")?.build()?, crate::JoinType::Full, vec!["k".into()])?
+            .build()?;
+        assert_eq!(ab.schema().field_names(), ["a.k", "b.k"]);
+        let merged =
+            crate::when(col("a.k").is_not_null(), col("a.k")).otherwise(col("b.k"))?;
+        assert_eq!(normalize_col(col("k"), &ab)?, merged);
+        assert_eq!(normalize_col(col("a.k"), &ab)?, col("a.k"));
+        let abc = LogicalPlanBuilder::from(ab)
+            .join_using(scan("c")?.build()?, crate::JoinType::Full, vec!["k".into()])?
+            .build()?;
+        assert_eq!(abc.schema().field_names(), ["a.k", "b.k", "c.k"]);
+        let LogicalPlan::Join(join) = abc else {
+            panic!("expected a join")
+        };
+        assert_eq!(join.on, [(merged, col("c.k"))]);
+        Ok(())
     }
 
     #[test]
