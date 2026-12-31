@@ -333,7 +333,8 @@ impl HashTableLookupExpr {
     ///   returned array keeps the build key's own data type;
     /// * the array must be non-empty, NULL-free (an `IN` list cannot express
     ///   `NULL` equality, so a NULL key would turn into a narrower predicate),
-    ///   and within the caller's `max_values` / `max_bytes` bounds.
+    ///   and within the caller's `max_values` / `max_bytes` bounds. Bytes count
+    ///   the logical Arrow slice, not the capacity of shared backing buffers.
     ///
     /// This is a read-only accessor for consumers that re-encode the membership
     /// predicate elsewhere; it does not change how the lookup evaluates rows.
@@ -370,7 +371,9 @@ impl HashTableLookupExpr {
         if values.is_empty() || values.null_count() != 0 {
             return None;
         }
-        if values.len() > max_values || values.get_array_memory_size() > max_bytes {
+        if values.len() > max_values
+            || values.to_data().get_slice_memory_size().ok()? > max_bytes
+        {
             return None;
         }
         Some(LookupBuildKey { key, values })
@@ -1097,6 +1100,19 @@ mod tests {
     }
 
     #[test]
+    fn build_key_membership_counts_only_the_logical_slice() {
+        let integers: ArrayRef = Arc::new(UInt64Array::from_iter_values(0..100_000));
+        let strings = utf8_values(&[&"x".repeat(600_000), "abc", "d"]);
+        // Two u64 values, or three i32 offsets and four UTF-8 bytes.
+        for values in [integers.slice(1, 2), strings.slice(1, 2)] {
+            let lease = test_build_lease(vec![Arc::clone(&values)], vec![values]);
+            let lookup = lookup_with_lease(vec![Arc::new(Column::new("k", 0))], lease);
+            assert!(lookup.build_key_membership(2, 16).is_some());
+            assert!(lookup.build_key_membership(2, 15).is_none());
+        }
+    }
+
+    #[test]
     fn build_key_membership_is_none_without_a_build_lease() {
         let values = utf8_values(&["trace-a"]);
         let lease =
@@ -1143,7 +1159,14 @@ mod tests {
             "trace-a", "trace-b",
         ]));
 
-        for values in [float_values, dictionary_values, view_values] {
+        let timestamp_values: ArrayRef =
+            Arc::new(arrow::array::TimestampNanosecondArray::from(vec![1, 2]));
+        for values in [
+            float_values,
+            dictionary_values,
+            view_values,
+            timestamp_values,
+        ] {
             let lease =
                 test_build_lease(vec![Arc::clone(&values)], vec![Arc::clone(&values)]);
             let lookup =
@@ -1151,7 +1174,7 @@ mod tests {
             assert!(
                 lookup.build_key_membership(16, 4096).is_none(),
                 "unexpected membership for {:?}",
-                lookup.children()[0].data_type(&Schema::empty()).unwrap()
+                values.data_type()
             );
         }
     }
