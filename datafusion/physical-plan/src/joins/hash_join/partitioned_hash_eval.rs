@@ -316,21 +316,25 @@ impl HashTableLookupExpr {
     /// Read-only view of the build-side membership this lookup checks rows against.
     ///
     /// Returns `None` unless the membership can be exposed exactly as a bounded,
-    /// single-column UTF-8 value list:
+    /// single-column UTF-8 or integer value list:
     ///
     /// * the lookup must carry a real build lease. Lookups built with
     ///   [`HashTableLookupExpr::new`] (tests, deserialized plans) have no build
     ///   data, so their membership is deliberately unavailable;
     /// * the join key must be exactly one column, and the lease must hold exactly
     ///   one evaluated key array for it;
-    /// * that array must be non-dictionary `Utf8`. `Utf8View`, `LargeUtf8`,
-    ///   dictionary encodings, numeric, decimal, float and every other type are
-    ///   rejected: the membership is meant for predicates that must agree with
-    ///   join equality, and e.g. signed zero or dictionary key domains would
-    ///   need a different representation;
+    /// * that array must be non-dictionary `Utf8` or a signed/unsigned integer of
+    ///   any width (`Int8`/`Int16`/`Int32`/`Int64`,
+    ///   `UInt8`/`UInt16`/`UInt32`/`UInt64`). `Utf8View`, `LargeUtf8`, dictionary
+    ///   encodings, float, decimal and every other type are rejected: the
+    ///   membership is meant for predicates that must agree with join equality,
+    ///   and e.g. signed zero, `NaN` or dictionary key domains would need a
+    ///   different representation. Integers carry no such hazard, so the
+    ///   returned array keeps the build key's own data type;
     /// * the array must be non-empty, NULL-free (an `IN` list cannot express
     ///   `NULL` equality, so a NULL key would turn into a narrower predicate),
-    ///   and within the caller's `max_values` / `max_bytes` bounds.
+    ///   and within the caller's `max_values` / `max_bytes` bounds. Bytes count
+    ///   the logical Arrow slice, not the capacity of shared backing buffers.
     ///
     /// This is a read-only accessor for consumers that re-encode the membership
     /// predicate elsewhere; it does not change how the lookup evaluates rows.
@@ -338,7 +342,7 @@ impl HashTableLookupExpr {
     /// # Ownership and lifetime
     ///
     /// The returned references borrow from the immutable
-    /// [`JoinBuildData`](super::exec::JoinBuildData) that the expression's lease
+    /// `JoinBuildData` that the expression's lease
     /// keeps alive. Published build data is never mutated, the lease holds the
     /// build-side memory reservation (and therefore the underlying buffers) for
     /// as long as the published map is reachable, and `with_new_children`
@@ -358,7 +362,8 @@ impl HashTableLookupExpr {
         let [values] = lease.values.as_slice() else {
             return None;
         };
-        if values.data_type() != &DataType::Utf8 {
+        let data_type = values.data_type();
+        if data_type != &DataType::Utf8 && !data_type.is_integer() {
             return None;
         }
         // An empty build has no membership, and NULL build keys match nothing
@@ -366,7 +371,9 @@ impl HashTableLookupExpr {
         if values.is_empty() || values.null_count() != 0 {
             return None;
         }
-        if values.len() > max_values || values.get_array_memory_size() > max_bytes {
+        if values.len() > max_values
+            || values.to_data().get_slice_memory_size().ok()? > max_bytes
+        {
             return None;
         }
         Some(LookupBuildKey { key, values })
@@ -1060,6 +1067,52 @@ mod tests {
     }
 
     #[test]
+    fn build_key_membership_exposes_integer_build_values() {
+        let signed: ArrayRef = Arc::new(arrow::array::Int64Array::from(vec![-1i64, 2]));
+        let unsigned: ArrayRef = Arc::new(UInt64Array::from(vec![1u64, 2]));
+        for values in [signed, unsigned] {
+            let lease =
+                test_build_lease(vec![Arc::clone(&values)], vec![Arc::clone(&values)]);
+            let lookup =
+                lookup_with_lease(vec![Arc::new(Column::new("trace_id", 0))], lease);
+
+            let membership = lookup.build_key_membership(16, 4096).unwrap();
+            assert_eq!(membership.values().data_type(), values.data_type());
+            assert_eq!(membership.values().len(), 2);
+            // Borrowed, not re-encoded, exactly like the `Utf8` case.
+            assert!(Arc::ptr_eq(membership.values(), &values));
+
+            // The caller's value and byte bounds still apply.
+            assert!(lookup.build_key_membership(1, 4096).is_none());
+            assert!(lookup.build_key_membership(16, 8).is_none());
+        }
+
+        // A NULL build key still makes the membership unavailable.
+        let with_null: ArrayRef =
+            Arc::new(arrow::array::Int64Array::from(vec![Some(1), None]));
+        let lease =
+            test_build_lease(vec![Arc::clone(&with_null)], vec![Arc::clone(&with_null)]);
+        assert!(
+            lookup_with_lease(vec![Arc::new(Column::new("trace_id", 0))], lease)
+                .build_key_membership(16, 4096)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn build_key_membership_counts_only_the_logical_slice() {
+        let integers: ArrayRef = Arc::new(UInt64Array::from_iter_values(0..100_000));
+        let strings = utf8_values(&[&"x".repeat(600_000), "abc", "d"]);
+        // Two u64 values, or three i32 offsets and four UTF-8 bytes.
+        for values in [integers.slice(1, 2), strings.slice(1, 2)] {
+            let lease = test_build_lease(vec![Arc::clone(&values)], vec![values]);
+            let lookup = lookup_with_lease(vec![Arc::new(Column::new("k", 0))], lease);
+            assert!(lookup.build_key_membership(2, 16).is_some());
+            assert!(lookup.build_key_membership(2, 15).is_none());
+        }
+    }
+
+    #[test]
     fn build_key_membership_is_none_without_a_build_lease() {
         let values = utf8_values(&["trace-a"]);
         let lease =
@@ -1093,9 +1146,10 @@ mod tests {
 
     #[test]
     fn build_key_membership_is_none_for_unsupported_key_types() {
-        // Numeric keys, `Utf8View` and dictionary keys are all out of scope: an
+        // Float keys, `Utf8View` and dictionary keys are all out of scope: an
         // exact `IN` list would need a different value domain.
-        let int_values: ArrayRef = Arc::new(arrow::array::Int32Array::from(vec![1, 2]));
+        let float_values: ArrayRef =
+            Arc::new(arrow::array::Float64Array::from(vec![1.0, 2.0]));
         let dictionary_values: ArrayRef = Arc::new(arrow::array::DictionaryArray::<
             arrow::datatypes::Int32Type,
         >::from_iter([
@@ -1105,7 +1159,14 @@ mod tests {
             "trace-a", "trace-b",
         ]));
 
-        for values in [int_values, dictionary_values, view_values] {
+        let timestamp_values: ArrayRef =
+            Arc::new(arrow::array::TimestampNanosecondArray::from(vec![1, 2]));
+        for values in [
+            float_values,
+            dictionary_values,
+            view_values,
+            timestamp_values,
+        ] {
             let lease =
                 test_build_lease(vec![Arc::clone(&values)], vec![Arc::clone(&values)]);
             let lookup =
@@ -1113,7 +1174,7 @@ mod tests {
             assert!(
                 lookup.build_key_membership(16, 4096).is_none(),
                 "unexpected membership for {:?}",
-                lookup.children()[0].data_type(&Schema::empty()).unwrap()
+                values.data_type()
             );
         }
     }
