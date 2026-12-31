@@ -338,7 +338,7 @@ impl HashTableLookupExpr {
     /// # Ownership and lifetime
     ///
     /// The returned references borrow from the immutable
-    /// [`JoinBuildData`](super::exec::JoinBuildData) that the expression's lease
+    /// `JoinBuildData` that the expression's lease
     /// keeps alive. Published build data is never mutated, the lease holds the
     /// build-side memory reservation (and therefore the underlying buffers) for
     /// as long as the published map is reachable, and `with_new_children`
