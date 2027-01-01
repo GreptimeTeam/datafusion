@@ -15,13 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::logical_plan::consumer::DEFAULT_TIMEZONE;
+use crate::logical_plan::producer::utils::timestamp_tz_parameters;
 use crate::logical_plan::producer::{SubstraitProducer, to_substrait_type};
 use crate::variation_const::{
     DATE_32_TYPE_VARIATION_REF, DECIMAL_128_TYPE_VARIATION_REF,
     DEFAULT_CONTAINER_TYPE_VARIATION_REF, DEFAULT_TYPE_VARIATION_REF, FLOAT_16_TYPE_NAME,
     LARGE_CONTAINER_TYPE_VARIATION_REF, TIME_32_TYPE_VARIATION_REF,
-    TIME_64_TYPE_VARIATION_REF, UNSIGNED_INTEGER_TYPE_VARIATION_REF,
-    VIEW_CONTAINER_TYPE_VARIATION_REF,
+    TIME_64_TYPE_VARIATION_REF, TIMESTAMP_TZ_TYPE_NAME,
+    UNSIGNED_INTEGER_TYPE_VARIATION_REF, VIEW_CONTAINER_TYPE_VARIATION_REF,
 };
 use datafusion::arrow::array::{Array, GenericListArray, OffsetSizeTrait};
 use datafusion::arrow::datatypes::DataType;
@@ -183,9 +185,27 @@ pub(crate) fn to_substrait_literal(
             }),
             DEFAULT_TYPE_VARIATION_REF,
         ),
-        // If timezone is present, no matter what the actual tz value is, it indicates the
-        // value of the timestamp is tied to UTC epoch. That's all that Substrait cares about.
-        // As the timezone is lost, this conversion may be lossy for downstream use of the value.
+        ScalarValue::TimestampSecond(Some(t), Some(tz))
+            if tz.as_ref() != DEFAULT_TIMEZONE =>
+        {
+            timestamp_tz_literal(producer, 0, *t, tz)
+        }
+        ScalarValue::TimestampMillisecond(Some(t), Some(tz))
+            if tz.as_ref() != DEFAULT_TIMEZONE =>
+        {
+            timestamp_tz_literal(producer, 3, *t, tz)
+        }
+        ScalarValue::TimestampMicrosecond(Some(t), Some(tz))
+            if tz.as_ref() != DEFAULT_TIMEZONE =>
+        {
+            timestamp_tz_literal(producer, 6, *t, tz)
+        }
+        ScalarValue::TimestampNanosecond(Some(t), Some(tz))
+            if tz.as_ref() != DEFAULT_TIMEZONE =>
+        {
+            timestamp_tz_literal(producer, 9, *t, tz)
+        }
+        // The consumer reads `PrecisionTimestampTz` back as UTC.
         ScalarValue::TimestampSecond(Some(t), Some(_)) => (
             LiteralType::PrecisionTimestampTz(PrecisionTimestamp {
                 precision: 0,
@@ -431,9 +451,39 @@ fn convert_array_to_literal_list<T: OffsetSizeTrait>(
     }
 }
 
+fn timestamp_tz_literal(
+    producer: &mut impl SubstraitProducer,
+    precision: i32,
+    value: i64,
+    tz: &str,
+) -> (LiteralType, u32) {
+    let type_anchor = producer.register_type(TIMESTAMP_TZ_TYPE_NAME.to_string());
+    let value = prost::Message::encode_to_vec(&pbjson_types::Int64Value { value });
+    (
+        LiteralType::UserDefined(substrait::proto::expression::literal::UserDefined {
+            type_anchor_type: Some(
+                substrait::proto::expression::literal::user_defined::TypeAnchorType::TypeReference(
+                    type_anchor,
+                ),
+            ),
+            type_parameters: timestamp_tz_parameters(precision, tz),
+            val: Some(
+                substrait::proto::expression::literal::user_defined::Val::Value(
+                    pbjson_types::Any {
+                        type_url: "google.protobuf.Int64Value".to_string(),
+                        value: value.into(),
+                    },
+                ),
+            ),
+        }),
+        DEFAULT_TYPE_VARIATION_REF,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logical_plan::consumer::DefaultSubstraitConsumer;
     use crate::logical_plan::consumer::from_substrait_literal_without_names;
     use crate::logical_plan::consumer::from_substrait_rex;
     use crate::logical_plan::consumer::from_substrait_type_without_names;
@@ -489,6 +539,10 @@ mod tests {
             (None, None),
             (Some(12345), Some("UTC".into())),
             (None, Some("UTC".into())),
+            (Some(12345), Some("+08:00".into())),
+            (None, Some("+08:00".into())),
+            (Some(12345), Some("Asia/Shanghai".into())),
+            (None, Some("Asia/Shanghai".into())),
         ] {
             round_trip_literal(ScalarValue::TimestampSecond(ts, tz.clone()))?;
             round_trip_literal(ScalarValue::TimestampMillisecond(ts, tz.clone()))?;
@@ -585,8 +639,12 @@ mod tests {
         let state = SessionContext::default().state();
         let mut producer = DefaultSubstraitProducer::new(&state);
         let substrait_literal = to_substrait_literal(&mut producer, &scalar)?;
+        // The consumer looks up user-defined types (like "timestamp_tz") in the producer's
+        // extensions.
+        let extensions = producer.get_extensions();
+        let consumer = DefaultSubstraitConsumer::new(&extensions, &state);
         let roundtrip_scalar =
-            from_substrait_literal_without_names(&test_consumer(), &substrait_literal)?;
+            from_substrait_literal_without_names(&consumer, &substrait_literal)?;
         assert_eq!(scalar, roundtrip_scalar);
         Ok(())
     }

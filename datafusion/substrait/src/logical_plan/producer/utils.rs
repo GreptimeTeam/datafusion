@@ -20,7 +20,7 @@ use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::common::{DFSchemaRef, plan_err};
 use datafusion::logical_expr::SortExpr;
 use substrait::proto::sort_field::{SortDirection, SortKind};
-use substrait::proto::{Expression, SortField};
+use substrait::proto::{Expression, SortField, r#type};
 
 // Substrait wants a list of all field names, including nested fields from structs,
 // also from within e.g. lists and maps. However, it does not want the list and map field names
@@ -84,6 +84,23 @@ pub(crate) fn to_substrait_precision(time_unit: &TimeUnit) -> i32 {
         TimeUnit::Microsecond => 6,
         TimeUnit::Nanosecond => 9,
     }
+}
+
+/// The `[precision, time zone]` parameters of a [`TIMESTAMP_TZ_TYPE_NAME`] type.
+///
+/// [`TIMESTAMP_TZ_TYPE_NAME`]: crate::variation_const::TIMESTAMP_TZ_TYPE_NAME
+pub(crate) fn timestamp_tz_parameters(
+    precision: i32,
+    tz: &str,
+) -> Vec<r#type::Parameter> {
+    vec![
+        r#type::Parameter {
+            parameter: Some(r#type::parameter::Parameter::Integer(precision.into())),
+        },
+        r#type::Parameter {
+            parameter: Some(r#type::parameter::Parameter::String(tz.to_string())),
+        },
+    ]
 }
 
 /// Wraps an expression with a `not()` function.

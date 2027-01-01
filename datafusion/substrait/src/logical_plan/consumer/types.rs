@@ -16,7 +16,10 @@
 // under the License.
 
 use super::SubstraitConsumer;
-use super::utils::{DEFAULT_TIMEZONE, from_substrait_precision, next_struct_field_name};
+use super::utils::{
+    DEFAULT_TIMEZONE, from_substrait_precision, from_timestamp_tz_parameters,
+    next_struct_field_name,
+};
 #[expect(deprecated)]
 use crate::variation_const::{
     DATE_32_TYPE_VARIATION_REF, DATE_64_TYPE_VARIATION_REF,
@@ -32,7 +35,9 @@ use crate::variation_const::{
     TIMESTAMP_SECOND_TYPE_VARIATION_REF, UNSIGNED_INTEGER_TYPE_VARIATION_REF,
     VIEW_CONTAINER_TYPE_VARIATION_REF,
 };
-use crate::variation_const::{FLOAT_16_TYPE_NAME, NULL_TYPE_NAME};
+use crate::variation_const::{
+    FLOAT_16_TYPE_NAME, NULL_TYPE_NAME, TIMESTAMP_TZ_TYPE_NAME,
+};
 use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, Fields, IntervalUnit, Schema, TimeUnit,
 };
@@ -275,6 +280,11 @@ pub fn from_substrait_type(
                         }
                         FLOAT_16_TYPE_NAME => Ok(DataType::Float16),
                         NULL_TYPE_NAME => Ok(DataType::Null),
+                        TIMESTAMP_TZ_TYPE_NAME => {
+                            let (unit, tz) =
+                                from_timestamp_tz_parameters(&u.type_parameters)?;
+                            Ok(DataType::Timestamp(unit, Some(tz)))
+                        }
                         _ => not_impl_err!(
                             "Unsupported Substrait user defined type with ref {} and variation {}",
                             u.type_reference,

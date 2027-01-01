@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::logical_plan::producer::utils::flatten_names;
+use crate::logical_plan::consumer::DEFAULT_TIMEZONE;
+use crate::logical_plan::producer::utils::{flatten_names, timestamp_tz_parameters};
 use crate::logical_plan::producer::{SubstraitProducer, to_substrait_precision};
 use crate::variation_const::{
     DATE_32_TYPE_VARIATION_REF, DATE_64_TYPE_VARIATION_REF,
@@ -24,7 +25,7 @@ use crate::variation_const::{
     DEFAULT_MAP_TYPE_VARIATION_REF, DEFAULT_TYPE_VARIATION_REF,
     DICTIONARY_MAP_TYPE_VARIATION_REF, DURATION_INTERVAL_DAY_TYPE_VARIATION_REF,
     FLOAT_16_TYPE_NAME, LARGE_CONTAINER_TYPE_VARIATION_REF, NULL_TYPE_NAME,
-    TIME_32_TYPE_VARIATION_REF, TIME_64_TYPE_VARIATION_REF,
+    TIME_32_TYPE_VARIATION_REF, TIME_64_TYPE_VARIATION_REF, TIMESTAMP_TZ_TYPE_NAME,
     UNSIGNED_INTEGER_TYPE_VARIATION_REF, VIEW_CONTAINER_TYPE_VARIATION_REF,
 };
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
@@ -145,16 +146,21 @@ pub(crate) fn to_substrait_type_from_field(
                     nullability,
                     precision,
                 }),
-                Some(_) => {
-                    // If timezone is present, no matter what the actual tz value is, it indicates the
-                    // value of the timestamp is tied to UTC epoch. That's all that Substrait cares about.
-                    // As the timezone is lost, this conversion may be lossy for downstream use of the value.
+                // The consumer reads `PrecisionTimestampTz` back as UTC.
+                Some(tz) if tz.as_ref() == DEFAULT_TIMEZONE => {
                     r#type::Kind::PrecisionTimestampTz(r#type::PrecisionTimestampTz {
                         type_variation_reference: DEFAULT_TYPE_VARIATION_REF,
                         nullability,
                         precision,
                     })
                 }
+                Some(tz) => r#type::Kind::UserDefined(r#type::UserDefined {
+                    type_reference: producer
+                        .register_type(TIMESTAMP_TZ_TYPE_NAME.to_string()),
+                    type_variation_reference: DEFAULT_TYPE_VARIATION_REF,
+                    nullability,
+                    type_parameters: timestamp_tz_parameters(precision, tz),
+                }),
             };
             Ok(substrait::proto::Type { kind: Some(kind) })
         }
@@ -414,7 +420,12 @@ mod tests {
         round_trip_type(DataType::Float32)?;
         round_trip_type(DataType::Float64)?;
 
-        for tz in [None, Some("UTC".into())] {
+        for tz in [
+            None,
+            Some("UTC".into()),
+            Some("+08:00".into()),
+            Some("Asia/Shanghai".into()),
+        ] {
             round_trip_type(DataType::Timestamp(TimeUnit::Second, tz.clone()))?;
             round_trip_type(DataType::Timestamp(TimeUnit::Millisecond, tz.clone()))?;
             round_trip_type(DataType::Timestamp(TimeUnit::Microsecond, tz.clone()))?;
