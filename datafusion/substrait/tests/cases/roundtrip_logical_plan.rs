@@ -1542,6 +1542,19 @@ async fn all_type_literal() -> Result<()> {
 }
 
 #[tokio::test]
+async fn roundtrip_zoned_timestamp() -> Result<()> {
+    // The zone decides where `date_trunc` cuts days, so it must survive the round trip in
+    // casts, literals and output types.
+    roundtrip_all_types(
+        r#"SELECT date_trunc('day', arrow_cast(ms_timestamp_col, 'Timestamp(Millisecond, Some("Asia/Shanghai"))')) AS d
+        FROM data
+        WHERE arrow_cast(ms_timestamp_col, 'Timestamp(Millisecond, Some("+08:00"))')
+            > arrow_cast('2020-01-01T00:00:00+08:00', 'Timestamp(Millisecond, Some("+08:00"))')"#,
+    )
+    .await
+}
+
+#[tokio::test]
 async fn roundtrip_literal_list() -> Result<()> {
     roundtrip("SELECT [[1,2,3], [], NULL, [NULL]] FROM data").await
 }

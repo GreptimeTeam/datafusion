@@ -28,13 +28,15 @@ use std::sync::Arc;
 use substrait::proto::SortField;
 use substrait::proto::sort_field::SortDirection;
 use substrait::proto::sort_field::SortKind::{ComparisonFunctionReference, Direction};
+use substrait::proto::r#type;
+use substrait::proto::r#type::parameter::Parameter;
 
 // Substrait PrecisionTimestampTz indicates that the timestamp is relative to UTC, which
 // is the same as the expectation for any non-empty timezone in DF, so any non-empty timezone
 // results in correct points on the timeline, and we pick UTC as a reasonable default.
 // However, DF uses the timezone also for some arithmetic and display purposes (see e.g.
 // https://github.com/apache/arrow-rs/blob/ee5694078c86c8201549654246900a4232d531a9/arrow-cast/src/cast/mod.rs#L1749).
-pub(super) const DEFAULT_TIMEZONE: &str = "UTC";
+pub(crate) const DEFAULT_TIMEZONE: &str = "UTC";
 
 pub(super) fn next_struct_field_name(
     column_idx: usize,
@@ -630,6 +632,33 @@ pub(crate) fn from_substrait_precision(
         precision => {
             not_impl_err!("Unsupported Substrait precision {precision}, for {type_name}")
         }
+    }
+}
+
+/// Reads the `[precision, time zone]` parameters of a [`TIMESTAMP_TZ_TYPE_NAME`] type.
+///
+/// [`TIMESTAMP_TZ_TYPE_NAME`]: crate::variation_const::TIMESTAMP_TZ_TYPE_NAME
+pub(crate) fn from_timestamp_tz_parameters(
+    parameters: &[r#type::Parameter],
+) -> datafusion::common::Result<(TimeUnit, Arc<str>)> {
+    match parameters {
+        [
+            r#type::Parameter {
+                parameter: Some(Parameter::Integer(precision)),
+            },
+            r#type::Parameter {
+                parameter: Some(Parameter::String(tz)),
+            },
+        ] => {
+            let precision = i32::try_from(*precision).map_err(|_| {
+                substrait_datafusion_err!("Invalid timestamp_tz precision {precision}")
+            })?;
+            let unit = from_substrait_precision(precision, "timestamp_tz")?;
+            Ok((unit, tz.as_str().into()))
+        }
+        _ => substrait_err!(
+            "timestamp_tz expects [precision, time zone] parameters, got {parameters:?}"
+        ),
     }
 }
 

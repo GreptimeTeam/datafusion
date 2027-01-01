@@ -130,3 +130,13 @@ pub const FLOAT_16_TYPE_NAME: &str = "fp16";
 ///
 /// [`DataType::Null`]: datafusion::arrow::datatypes::DataType::Null
 pub const NULL_TYPE_NAME: &str = "null";
+
+/// For [`DataType::Timestamp`] with a time zone other than `UTC`.
+///
+/// Substrait's `PrecisionTimestampTz` has no time zone, and DataFusion uses the zone for
+/// arithmetic, truncation and casts, so a zoned timestamp is a user defined type with the
+/// parameters `[precision: integer, time zone: string]`. Literals of this type carry the
+/// epoch value as a `google.protobuf.Int64Value`.
+///
+/// [`DataType::Timestamp`]: datafusion::arrow::datatypes::DataType::Timestamp
+pub const TIMESTAMP_TZ_TYPE_NAME: &str = "timestamp_tz";

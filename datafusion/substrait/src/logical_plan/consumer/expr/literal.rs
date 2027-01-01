@@ -17,8 +17,9 @@
 
 use crate::logical_plan::consumer::SubstraitConsumer;
 use crate::logical_plan::consumer::types::from_substrait_type;
-use crate::logical_plan::consumer::utils::{DEFAULT_TIMEZONE, next_struct_field_name};
-use crate::variation_const::FLOAT_16_TYPE_NAME;
+use crate::logical_plan::consumer::utils::{
+    DEFAULT_TIMEZONE, from_timestamp_tz_parameters, next_struct_field_name,
+};
 #[expect(deprecated)]
 use crate::variation_const::{
     DEFAULT_CONTAINER_TYPE_VARIATION_REF, DEFAULT_TYPE_VARIATION_REF,
@@ -30,9 +31,12 @@ use crate::variation_const::{
     TIMESTAMP_SECOND_TYPE_VARIATION_REF, UNSIGNED_INTEGER_TYPE_VARIATION_REF,
     VIEW_CONTAINER_TYPE_VARIATION_REF,
 };
+use crate::variation_const::{FLOAT_16_TYPE_NAME, TIMESTAMP_TZ_TYPE_NAME};
 use datafusion::arrow::array::{AsArray, MapArray, new_empty_array};
 use datafusion::arrow::buffer::OffsetBuffer;
-use datafusion::arrow::datatypes::{Field, IntervalDayTime, IntervalMonthDayNano};
+use datafusion::arrow::datatypes::{
+    Field, IntervalDayTime, IntervalMonthDayNano, TimeUnit,
+};
 use datafusion::arrow::temporal_conversions::NANOSECONDS;
 use datafusion::common::scalar::ScalarStructBuilder;
 use datafusion::common::{
@@ -515,6 +519,42 @@ pub(crate) fn from_substrait_literal(
                         let f16_val =
                             half::f16::from_le_bytes(u32_bytes[0..2].try_into().unwrap());
                         return Ok(ScalarValue::Float16(Some(f16_val)));
+                    }
+                    TIMESTAMP_TZ_TYPE_NAME => {
+                        let (unit, tz) =
+                            from_timestamp_tz_parameters(&user_defined.type_parameters)?;
+                        let Some(Val::Value(value_any)) = user_defined.val.as_ref()
+                        else {
+                            return substrait_err!("timestamp_tz value is empty");
+                        };
+                        if value_any.type_url != "google.protobuf.Int64Value" {
+                            return substrait_err!(
+                                "timestamp_tz value is not a google.protobuf.Int64Value"
+                            );
+                        }
+                        let value =
+                            pbjson_types::Int64Value::decode(value_any.value.clone())
+                                .map_err(|err| {
+                                    substrait_datafusion_err!(
+                                        "Failed to decode timestamp_tz value: {err}"
+                                    )
+                                })?
+                                .value;
+                        let tz = Some(tz);
+                        return Ok(match unit {
+                            TimeUnit::Second => {
+                                ScalarValue::TimestampSecond(Some(value), tz)
+                            }
+                            TimeUnit::Millisecond => {
+                                ScalarValue::TimestampMillisecond(Some(value), tz)
+                            }
+                            TimeUnit::Microsecond => {
+                                ScalarValue::TimestampMicrosecond(Some(value), tz)
+                            }
+                            TimeUnit::Nanosecond => {
+                                ScalarValue::TimestampNanosecond(Some(value), tz)
+                            }
+                        });
                     }
                     // Kept for backwards compatibility - producers should use IntervalCompound instead
                     #[expect(deprecated)]
